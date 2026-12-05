@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# My stuff
+uv.lock
+*.pkl
+
+data/*
+ResNet56_model/*
