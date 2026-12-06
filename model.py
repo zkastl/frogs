@@ -90,72 +90,93 @@ class Resnet(nn.Module):
 def ResNet56():
     return Resnet(block_type=BasicConvBlock, num_blocks=[9,9,9])
 
+def pick_amp_dtype(device):
+  '''bf16 on GPUs with native support (compute capability >= 8.0: Ampere/Ada/Hopper, incl. Jetson Orin
+  and RTX 30-series laptops), otherwise None = full fp32. Checks the capability directly because
+  torch.cuda.is_bf16_supported() also returns True when bf16 is only (slowly) emulated.'''
+  if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
+    return torch.bfloat16
+  return None
+
+def autocast(parameters):
+  '''Mixed-precision context from parameters.AMP_DTYPE (None disables it).'''
+  dtype = parameters.AMP_DTYPE
+  return torch.autocast(device_type=parameters.DEVICE.type, dtype=dtype or torch.bfloat16, enabled=dtype is not None)
+
+def memory_format(parameters):
+  '''channels_last only pays off together with mixed precision; in fp32 it was much slower.'''
+  return torch.channels_last if parameters.CHANNELS_LAST else torch.contiguous_format
+
 def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader):
 
   EPOCHS = num_epochs
   train_examples_num = len(train_loader.dataset)
   val_examples_num = len(val_loader.dataset)
   train_costs, val_costs = [], []
+  fmt = memory_format(parameters)
+  model.to(memory_format=fmt)
+  on_cuda = parameters.DEVICE.type == "cuda"
 
   # training phase
   for epoch in range(EPOCHS):
 
-    train_running_loss= 0
-    correct_train = 0
+    # accumulate on the GPU; .item() only once per epoch to avoid a sync every step
+    train_running_loss = torch.zeros((), device=parameters.DEVICE)
+    correct_train = torch.zeros((), device=parameters.DEVICE)
 
     model.train()
+    if on_cuda:
+      torch.cuda.reset_peak_memory_stats(parameters.DEVICE)
 
     for inputs, labels in train_loader:
-      inputs, labels = inputs.to(parameters.DEVICE) , labels.to(parameters.DEVICE)
+      inputs, labels = inputs.to(parameters.DEVICE, memory_format=fmt) , labels.to(parameters.DEVICE)
 
       ''' for every mini-batch during the training phase we typically want to explicitly set the gradients to zero before starting to do backpropagation '''
 
       optimizer.zero_grad()
-      prediction = model(inputs)
-      loss= criterion(prediction, labels)
+      with autocast(parameters):
+        prediction = model(inputs)
+        loss= criterion(prediction, labels)
       loss.backward()
       optimizer.step()
 
 
 
-      #find the maximum along the row use dim =1 to torch.max()
-      _, predicted_output = torch.max(prediction.data, 1)
-
       # update the running correct
-      correct_train += (predicted_output ==labels).float().sum().item()
+      correct_train += (prediction.detach().argmax(1) == labels).sum()
 
       '''
         Compute batch loss multiply each average batch loss with batch length the batch-length
         is input.size(0) which gives the number total images in each batch. Essentially I am 
         un-avereaging the previously calculated Loss
       '''
-      train_running_loss += loss.item()*inputs.size(0)
+      train_running_loss += loss.detach()*inputs.size(0)
 
-    train_epoch_loss = train_running_loss/ train_examples_num
+    train_epoch_loss = train_running_loss.item() / train_examples_num
     train_costs.append(train_epoch_loss)
-    train_epoch_accuracy = correct_train/ train_examples_num
+    train_epoch_accuracy = correct_train.item() / train_examples_num
 
-    val_running_loss= 0
-    correct_val = 0
+    val_running_loss = torch.zeros((), device=parameters.DEVICE)
+    correct_val = torch.zeros((), device=parameters.DEVICE)
 
     model.eval()
     with torch.no_grad():
       for inputs_labels in val_loader:
-        inputs, labels = inputs_labels[0].to(parameters.DEVICE) , inputs_labels[1].to(parameters.DEVICE)
+        inputs, labels = inputs_labels[0].to(parameters.DEVICE, memory_format=fmt) , inputs_labels[1].to(parameters.DEVICE)
 
-        prediction = model(inputs)
-        loss= criterion(prediction, labels)
+        with autocast(parameters):
+          prediction = model(inputs)
+          loss= criterion(prediction, labels)
 
-        _, predicted_output= torch.max(prediction.data, 1)
-        correct_val += (predicted_output == labels).float().sum().item()
+        correct_val += (prediction.argmax(1) == labels).sum()
+        val_running_loss += loss*inputs.size(0)
 
-        val_running_loss += loss.item()*inputs.size(0)
-
-    val_epoch_loss = val_running_loss/ val_examples_num
+    val_epoch_loss = val_running_loss.item() / val_examples_num
     val_costs.append(val_epoch_loss)
-    val_epoch_accuracy = correct_val/ val_examples_num
+    val_epoch_accuracy = correct_val.item() / val_examples_num
 
-    print(f"Epoch {epoch+1//EPOCHS}: train-loss = {train_epoch_loss:0.6f} | train-acc = {train_epoch_accuracy:0.6f} | val-loss = {val_epoch_loss:0.6f} | val-acc = {val_epoch_accuracy:0.6f}")
+    print(f"Epoch {epoch+1}/{EPOCHS}: train-loss = {train_epoch_loss:0.6f} | train-acc = {train_epoch_accuracy:0.6f} | val-loss = {val_epoch_loss:0.6f} | val-acc = {val_epoch_accuracy:0.6f}"
+          + (f" | peak-mem = {torch.cuda.max_memory_allocated(parameters.DEVICE) / 2**20:.0f} MiB" if on_cuda else ""))
 
     torch.save(model.state_dict(),f"./ResNet56_model/checkpoint_gpu_{epoch+1}")
 
