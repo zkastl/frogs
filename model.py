@@ -1,3 +1,4 @@
+import time
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
@@ -116,6 +117,8 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
   fmt = memory_format(parameters)
   model.to(memory_format=fmt)
   on_cuda = parameters.DEVICE.type == "cuda"
+  total_train_time = 0.0
+  run_start = time.perf_counter()
 
   # training phase
   for epoch in range(EPOCHS):
@@ -127,6 +130,7 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
     model.train()
     if on_cuda:
       torch.cuda.reset_peak_memory_stats(parameters.DEVICE)
+    epoch_start = time.perf_counter()
 
     for inputs, labels in train_loader:
       inputs, labels = inputs.to(parameters.DEVICE, memory_format=fmt) , labels.to(parameters.DEVICE)
@@ -155,6 +159,9 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
     train_epoch_loss = train_running_loss.item() / train_examples_num
     train_costs.append(train_epoch_loss)
     train_epoch_accuracy = correct_train.item() / train_examples_num
+    train_time = time.perf_counter() - epoch_start
+    total_train_time += train_time
+    val_start = time.perf_counter()
 
     val_running_loss = torch.zeros((), device=parameters.DEVICE)
     correct_val = torch.zeros((), device=parameters.DEVICE)
@@ -174,12 +181,18 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
     val_epoch_loss = val_running_loss.item() / val_examples_num
     val_costs.append(val_epoch_loss)
     val_epoch_accuracy = correct_val.item() / val_examples_num
+    val_time = time.perf_counter() - val_start
 
     print(f"Epoch {epoch+1}/{EPOCHS}: train-loss = {train_epoch_loss:0.6f} | train-acc = {train_epoch_accuracy:0.6f} | val-loss = {val_epoch_loss:0.6f} | val-acc = {val_epoch_accuracy:0.6f}"
-          + (f" | peak-mem = {torch.cuda.max_memory_allocated(parameters.DEVICE) / 2**20:.0f} MiB" if on_cuda else ""))
+          + (f" | peak-mem = {torch.cuda.max_memory_allocated(parameters.DEVICE) / 2**20:.0f} MiB" if on_cuda else "")
+          + f" | time = {train_time:.1f}s train + {val_time:.1f}s val")
 
     torch.save(model.state_dict(),f"./ResNet56_model/checkpoint_gpu_{epoch+1}")
 
   torch.save(model.state_dict(),f"./ResNet56_model/final_gpu")
+
+  total_time = time.perf_counter() - run_start
+  print(f"Training time: {total_train_time:.1f}s over {EPOCHS} epochs ({total_train_time / EPOCHS:.1f}s/epoch) | "
+        f"total incl. validation and checkpoints: {total_time:.1f}s")
 
   return train_costs, val_costs
