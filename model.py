@@ -90,9 +90,9 @@ class Resnet(nn.Module):
 def ResNet56():
     return Resnet(block_type=BasicConvBlock, num_blocks=[9,9,9])
 
-def train_model(model:nn.Module, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader):
+def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader):
 
-  EPOCHS = 15
+  EPOCHS = num_epochs
   train_examples_num = len(train_loader.dataset)
   val_examples_num = len(val_loader.dataset)
   train_costs, val_costs = [], []
