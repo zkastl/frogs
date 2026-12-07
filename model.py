@@ -88,7 +88,10 @@ class Resnet(nn.Module):
         return out
 
 def ResNet56():
-    return Resnet(block_type=BasicConvBlock, num_blocks=[9,9,9])
+   return Resnet(block_type=BasicConvBlock, num_blocks=[9,9,9])
+
+def ResNet8():
+   return Resnet(block_type=BasicConvBlock, num_blocks=[1,1,1])
 
 def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader):
 
@@ -115,7 +118,6 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
       loss= criterion(prediction, labels)
       loss.backward()
       optimizer.step()
-
 
 
       #find the maximum along the row use dim =1 to torch.max()
@@ -162,3 +164,6 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
   torch.save(model.state_dict(),f"./ResNet56_model/final_gpu")
 
   return train_costs, val_costs
+
+def kd_loss():
+   pass

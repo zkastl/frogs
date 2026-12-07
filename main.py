@@ -1,8 +1,10 @@
 import torch
-import torch.optim as optim
 
+from torch import optim
+from torchsummary import summary
 from model import *
 from dataloader import *
+
 
 class Config:
     def __init__(self):
@@ -17,6 +19,7 @@ if __name__ == "__main__":
     config = Config()
     print(config.DEVICE)
     model = ResNet56().to(config.DEVICE)
+    summary(model, (3,32,32))
     criterion = nn.CrossEntropyLoss()
     #optimizer = optim.SGD(model.parameters(), lr=config.LEARNING_RATE)
     optimizer = optim.AdamW(model.parameters(), lr=config.LEARNING_RATE)
@@ -35,9 +38,8 @@ if __name__ == "__main__":
     test_model = ResNet56()
     test_model.load_state_dict(torch.load('./ResNet56_model/final_gpu'))
 
-    """Testing the model"""
-
-    test_samples_num = len(test_loader.dataset)
+    # Testing the model
+    test_samples_num = len(test_loader.dataset) # pyright: ignore[reportArgumentType]
     correct = 0
 
     test_model.eval().to(config.DEVICE)
