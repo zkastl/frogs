@@ -228,3 +228,5 @@ uv.lock
 
 data/*
 ResNet56_model/*
+ResNet8_ref_model/*
+ResNet8_slim_model/*

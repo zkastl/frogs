@@ -1,7 +1,8 @@
 import torch
 import torch.nn.functional as F
-import torch.nn as nn
-from collections import OrderedDict 
+
+from torch import nn
+from collections import OrderedDict
 
 class LambdaLayer(nn.Module):
   def __init__(self, lambd):
@@ -9,7 +10,7 @@ class LambdaLayer(nn.Module):
     self.lambd = lambd
 
   def forward(self, x):
-    return self.lambd(x)    
+    return self.lambd(x)
 
 class BasicConvBlock(nn.Module):
     def __init__(self, in_channels, out_channels, stride=1, option='A'):
@@ -33,8 +34,8 @@ class BasicConvBlock(nn.Module):
 
             if option == 'B':
                 self.shortcut = nn.Sequential(OrderedDict([
-                    ('s_conv1', nn.Conv2d(in_channels, 2*out_channels, kernel_size=1, stride=stride, padding=0, bias=False)),
-                    ('s_bn1', nn.BatchNorm2d(2*out_channels))
+                    ('s_conv1', nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, padding=0, bias=False)),
+                    ('s_bn1', nn.BatchNorm2d(out_channels))
                 ]))
 
     def forward(self, x):
@@ -45,7 +46,7 @@ class BasicConvBlock(nn.Module):
 
 class Resnet(nn.Module):
     '''ResNet-56 architecture for CIFAR10 dataset with a shape of 32x32x3'''
-    def __init__(self, block_type, num_blocks):
+    def __init__(self, block_type, channels, num_blocks):
         super(Resnet, self).__init__()
 
         self.in_channels = 16
@@ -54,9 +55,9 @@ class Resnet(nn.Module):
         self.bn0 = nn.BatchNorm2d(16)
 
         #num_bocks = value of n; here, it is 9 and 6n+2=56
-        self.block1 = self.__build_layer(block_type, 16, num_blocks[0], starting_stride=1)
-        self.block2 = self.__build_layer(block_type, 32 , num_blocks[1], starting_stride = 2)
-        self.block3 = self.__build_layer(block_type, 64 , num_blocks[2], starting_stride = 2)
+        self.block1 = self.__build_layer(block_type, channels[0], num_blocks[0], starting_stride=1)
+        self.block2 = self.__build_layer(block_type, channels[1] , num_blocks[1], starting_stride=2)
+        self.block3 = self.__build_layer(block_type, channels[2] , num_blocks[2], starting_stride=2)
 
         self.avgpool = nn.AdaptiveAvgPool2d((1,1))
         self.linear = nn.Linear(64, 10)
@@ -88,12 +89,15 @@ class Resnet(nn.Module):
         return out
 
 def ResNet56():
-   return Resnet(block_type=BasicConvBlock, num_blocks=[9,9,9])
+   return Resnet(block_type=BasicConvBlock, channels=[16,32,64], num_blocks=[9,9,9])
 
-def ResNet8():
-   return Resnet(block_type=BasicConvBlock, num_blocks=[1,1,1])
+def ResNet8_Narrow():
+   return Resnet(block_type=BasicConvBlock, channels=[8,16,32], num_blocks=[1,1,1])
 
-def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader):
+def ResNet8_Reference():
+   return Resnet(block_type=BasicConvBlock, channels=[16,32,64], num_blocks=[1,1,1])
+
+def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader, model_folder):
 
   EPOCHS = num_epochs
   train_examples_num = len(train_loader.dataset)
@@ -103,7 +107,7 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
   # training phase
   for epoch in range(EPOCHS):
 
-    train_running_loss= 0
+    train_running_loss = 0
     correct_train = 0
 
     model.train()
@@ -111,7 +115,10 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
     for inputs, labels in train_loader:
       inputs, labels = inputs.to(parameters.DEVICE) , labels.to(parameters.DEVICE)
 
-      ''' for every mini-batch during the training phase we typically want to explicitly set the gradients to zero before starting to do backpropagation '''
+      '''   
+        for every mini-batch during the training phase we typically want to explicitly set
+        the gradients to zero before starting to do backpropagation
+      '''
 
       optimizer.zero_grad()
       prediction = model(inputs)
@@ -119,12 +126,11 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
       loss.backward()
       optimizer.step()
 
-
       #find the maximum along the row use dim =1 to torch.max()
       _, predicted_output = torch.max(prediction.data, 1)
 
       # update the running correct
-      correct_train += (predicted_output ==labels).float().sum().item()
+      correct_train += (predicted_output == labels).float().sum().item()
 
       '''
         Compute batch loss multiply each average batch loss with batch length the batch-length
@@ -133,11 +139,11 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
       '''
       train_running_loss += loss.item()*inputs.size(0)
 
-    train_epoch_loss = train_running_loss/ train_examples_num
+    train_epoch_loss = train_running_loss / train_examples_num
     train_costs.append(train_epoch_loss)
-    train_epoch_accuracy = correct_train/ train_examples_num
+    train_epoch_accuracy = correct_train / train_examples_num
 
-    val_running_loss= 0
+    val_running_loss = 0
     correct_val = 0
 
     model.eval()
@@ -146,24 +152,19 @@ def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer
         inputs, labels = inputs_labels[0].to(parameters.DEVICE) , inputs_labels[1].to(parameters.DEVICE)
 
         prediction = model(inputs)
-        loss= criterion(prediction, labels)
+        loss = criterion(prediction, labels)
 
         _, predicted_output= torch.max(prediction.data, 1)
         correct_val += (predicted_output == labels).float().sum().item()
 
-        val_running_loss += loss.item()*inputs.size(0)
+        val_running_loss += loss.item() * inputs.size(0)
 
-    val_epoch_loss = val_running_loss/ val_examples_num
+    val_epoch_loss = val_running_loss / val_examples_num
     val_costs.append(val_epoch_loss)
-    val_epoch_accuracy = correct_val/ val_examples_num
-
+    val_epoch_accuracy = correct_val / val_examples_num
     print(f"Epoch {epoch+1//EPOCHS}: train-loss = {train_epoch_loss:0.6f} | train-acc = {train_epoch_accuracy:0.6f} | val-loss = {val_epoch_loss:0.6f} | val-acc = {val_epoch_accuracy:0.6f}")
+    torch.save(model.state_dict(),f"{model_folder}/checkpoint_gpu_{epoch+1}")
 
-    torch.save(model.state_dict(),f"./ResNet56_model/checkpoint_gpu_{epoch+1}")
-
-  torch.save(model.state_dict(),f"./ResNet56_model/final_gpu")
+  torch.save(model.state_dict(), f"{model_folder}/final_gpu")
 
   return train_costs, val_costs
-
-def kd_loss():
-   pass
