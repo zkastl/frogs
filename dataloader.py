@@ -1,61 +1,143 @@
+"""Rare-class CIFAR-10 splits and GPU-resident loading (research plan, Sec. 01).
+
+Split once, before subsampling:
+  * dev:    500 images per class from the official training set, fixed by split_seed
+  * native: the remaining 4,500 per class (45,000)
+  * scarce: native with the target class cut to n_target images (drawn by draw_seed); every
+            other image is kept, so scarce is a subset of native (nested)
+  * test:   the official 10,000-image test set, untouched
+
+The whole dataset is copied to the device once; batching, shuffling and augmentation happen
+there. Order and augmentation come from seeded generators, so two runs built from the same
+`TrainStream` seed see identical minibatches, crops and flips (scratch vs. KD pairing).
+"""
 import numpy as np
-from torch.utils.data import DataLoader, random_split
-from torchvision import datasets, transforms
+import torch
+import torch.nn.functional as F
+from torchvision import datasets
 
-def make_splits(targets, minority_class, ratio=50, n_dev_per_class=500,
-                dev_seed=42, train_seed=0):
-    """Balanced dev set (n_dev_per_class per class, fixed by dev_seed) +
-    train set where `minority_class` is reduced to n_major/ratio examples."""
+FROG = 6
+UPDATES_PER_NATIVE_EPOCH = 45_000 / 128
+
+
+def make_splits(targets, target_class=FROG, n_target=100, n_dev_per_class=500,
+                split_seed=42, draw_seed=1):
+    """Return (native_idx, scarce_idx, dev_idx) as sorted indices into the official training set.
+
+    dev_idx depends only on split_seed; the scarce draw depends only on draw_seed (one per
+    training seed), so all seeds share one dev set and every scarce pool nests in native."""
     y = np.asarray(targets)
-    classes = np.unique(y)
+    split_rng = np.random.default_rng(split_seed)
+    dev, native = [], []
+    for c in np.unique(y):
+        perm = split_rng.permutation(np.flatnonzero(y == c))
+        dev.append(perm[:n_dev_per_class])
+        native.append(perm[n_dev_per_class:])
+    dev_idx = np.sort(np.concatenate(dev))
+    native_idx = np.sort(np.concatenate(native))
 
-    # Dev split: depends only on dev_seed
-    dev_rng = np.random.default_rng(dev_seed)
-    perms = {c: dev_rng.permutation(np.flatnonzero(y == c)) for c in classes}
-    dev_idx = np.concatenate([perms[c][:n_dev_per_class] for c in classes])
+    native_targets = native_idx[y[native_idx] == target_class]
+    kept_targets = np.random.default_rng(draw_seed).choice(native_targets, n_target, replace=False)
+    scarce_idx = np.sort(np.concatenate([native_idx[y[native_idx] != target_class], kept_targets]))
+    return native_idx, scarce_idx, dev_idx
 
-    # Train pool: the remaining images, reshuffled by train_seed
-    train_rng = np.random.default_rng(train_seed)
-    pools = {c: train_rng.permutation(perms[c][n_dev_per_class:]) for c in classes}
 
-    n_major = min(len(p) for p in pools.values())   # 4500
-    n_minor = int(round(n_major / ratio))            # 90 for ratio=50
-    train_counts = {int(c): (n_minor if c == minority_class else n_major) for c in classes}
-    train_idx = np.concatenate([pools[c][:train_counts[int(c)]] for c in classes])
-    return train_idx, dev_idx, train_counts
+def gpu_augment(x, generator):
+    """RandomCrop(32, padding=4) + RandomHorizontalFlip on a whole NCHW batch, drawn from `generator`."""
+    N, C, H, W = x.shape
+    x = F.pad(x, (4, 4, 4, 4))
+    i = torch.randint(0, 9, (N,), device=x.device, generator=generator)
+    j = torch.randint(0, 9, (N,), device=x.device, generator=generator)
+    rows = (i[:, None] + torch.arange(H, device=x.device))[:, None, :, None]
+    cols = (j[:, None] + torch.arange(W, device=x.device))[:, None, None, :]
+    n = torch.arange(N, device=x.device)[:, None, None, None]
+    c = torch.arange(C, device=x.device)[None, :, None, None]
+    x = x[n, c, rows, cols]
+    flip = torch.rand(N, device=x.device, generator=generator) < 0.5
+    return torch.where(flip[:, None, None, None], x.flip(3), x)
 
-def Dataloader_cifar():
 
-    train_transform = transforms.Compose([
-        transforms.RandomCrop(32, padding=4),
-        transforms.RandomHorizontalFlip(),
-        transforms.ToTensor()
-    ])
+class TrainStream:
+    """Fixed number of augmented training minibatches over fresh shuffled passes of a pool.
 
-    #transform = transforms.Compose([ transforms.ToTensor(), transforms.Normalize( mean = [0.5], std= [0.5])])
+    Passes are concatenated, so every batch has exactly batch_size images and the scarce pool
+    is cycled for the same number of updates as the native pool. Iterating twice with the same
+    seed gives identical batches."""
 
-    root_input_dataset_dir =  "./data"
-    train_dataset = datasets.CIFAR10( root_input_dataset_dir, download = True, train = True, transform = train_transform )
-    test_dataset = datasets.CIFAR10( root_input_dataset_dir, download = True, train = False, transform = train_transform )
+    def __init__(self, x, y, ids, mean, std, batch_size, num_updates, seed):
+        self.x, self.y, self.ids = x, y, ids
+        self.mean, self.std = mean, std
+        self.batch_size, self.num_updates, self.seed = batch_size, num_updates, seed
 
-    # augment the cifar10 dataset with the dev work
-    train_idx, dev_idx, train_counts = make_splits(train_dataset.targets, minority_class=6)
-    idx = np.asarray(train_idx)
-    train_dataset.data = train_dataset.data[idx]
-    train_dataset.targets = [train_dataset.targets[i] for i in idx]
+    def __len__(self):
+        return self.num_updates
 
-    print(len(train_dataset))
-    train_dataset, val_dataset = random_split(train_dataset, [int(len(train_dataset)*0.8), int(len(train_dataset)*0.2)]) # only looking at dev for now
+    def __iter__(self):
+        dev = self.y.device
+        order_gen = torch.Generator(device=dev).manual_seed(self.seed)
+        aug_gen = torch.Generator(device=dev).manual_seed(self.seed + 1_000_003)
+        n, bs = len(self.y), self.batch_size
+        buf = torch.empty(0, dtype=torch.long, device=dev)
+        for _ in range(self.num_updates):
+            while len(buf) < bs:
+                buf = torch.cat([buf, torch.randperm(n, device=dev, generator=order_gen)])
+            idx, buf = buf[:bs], buf[bs:]
+            xb = gpu_augment(self.x[idx].float().div_(255), aug_gen)
+            yield (xb - self.mean) / self.std, self.y[idx], idx
 
-    print(f"Image shape of a random sample image : {train_dataset[0][0].numpy().shape}", end = "\n\n")
-    print(f"Training Set Size : {len(train_dataset)}", end = "\n\n")
-    print(f"Validation Set Size : {len(val_dataset)}", end = "\n\n")
-    print(f"Test Set Size : {len(test_dataset)}")
 
-    batch_size =32
+class EvalLoader:
+    """Un-augmented, unshuffled batches of (inputs, labels, image_ids)."""
 
-    train_loader = DataLoader(train_dataset, batch_size= batch_size, shuffle =True)
-    val_loader = DataLoader(val_dataset, batch_size = batch_size, shuffle = True)
-    test_loader = DataLoader(test_dataset, batch_size = 1000, shuffle =True)
+    def __init__(self, x, y, ids, mean, std, batch_size=1024):
+        self.x, self.y, self.ids = x, y, ids
+        self.mean, self.std = mean, std
+        self.batch_size = batch_size
+        self.dataset = y
 
-    return train_loader, val_loader, test_loader
+    def __len__(self):
+        return (len(self.y) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        for k in range(0, len(self.y), self.batch_size):
+            xb = self.x[k:k + self.batch_size].float().div_(255)
+            yield (xb - self.mean) / self.std, self.y[k:k + self.batch_size], self.ids[k:k + self.batch_size]
+
+
+def _to_device(images, targets, ids, device):
+    x = torch.from_numpy(np.ascontiguousarray(images)).to(device).permute(0, 3, 1, 2).contiguous()
+    y = torch.as_tensor(np.asarray(targets), dtype=torch.long, device=device)
+    return x, y, torch.as_tensor(ids, dtype=torch.long, device=device)
+
+
+def load_cifar10(device, pool, draw_seed, stream_seed, num_updates, batch_size=128,
+                 target_class=FROG, n_target=100, split_seed=42, root="./data"):
+    """Training stream for `pool` ('native' or 'scarce'), plus dev and test loaders.
+
+    Normalization uses the per-channel mean/std of the training pool, so paired methods on one
+    pool share it. Image ids are indices into the official train (dev) or test set."""
+    if pool not in ("native", "scarce"):
+        raise ValueError(f"pool must be 'native' or 'scarce', got {pool!r}")
+    train_set = datasets.CIFAR10(root, download=True, train=True)
+    test_set = datasets.CIFAR10(root, download=True, train=False)
+    y_all = np.asarray(train_set.targets)
+
+    native_idx, scarce_idx, dev_idx = make_splits(
+        y_all, target_class, n_target, split_seed=split_seed, draw_seed=draw_seed)
+    train_idx = native_idx if pool == "native" else scarce_idx
+
+    pixels = train_set.data[train_idx].reshape(-1, 3) / 255.0
+    mean = torch.tensor(pixels.mean(0), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(pixels.std(0), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+
+    train = TrainStream(*_to_device(train_set.data[train_idx], y_all[train_idx], train_idx, device),
+                        mean, std, batch_size, num_updates, stream_seed)
+    dev = EvalLoader(*_to_device(train_set.data[dev_idx], y_all[dev_idx], dev_idx, device), mean, std)
+    test = EvalLoader(*_to_device(test_set.data, test_set.targets, np.arange(len(test_set.targets)), device),
+                      mean, std)
+
+    split = {"native_idx": native_idx, "scarce_idx": scarce_idx, "dev_idx": dev_idx,
+             "train_idx": train_idx, "mean": mean.flatten().cpu().numpy(), "std": std.flatten().cpu().numpy()}
+    counts = np.bincount(y_all[train_idx], minlength=10)
+    print(f"{pool} pool: {len(train_idx)} images, per class {counts.tolist()} | dev {len(dev_idx)} | test {len(test.y)}")
+    return train, dev, test, split

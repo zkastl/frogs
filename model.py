@@ -1,81 +1,77 @@
+import time
 import torch
 import torch.nn.functional as F
 
 from torch import nn
 from collections import OrderedDict
 
-class LambdaLayer(nn.Module):
-  def __init__(self, lambd):
-    super(LambdaLayer, self).__init__()
-    self.lambd = lambd
 
-  def forward(self, x):
-    return self.lambd(x)
+class PadShortcut(nn.Module):
+    '''Option A shortcut (He et al. 2016, Sec. 4.2): subsample by 2 and zero-pad the new channels.'''
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        self.extra = out_channels - in_channels
+
+    def forward(self, x):
+        x = x[:, :, ::2, ::2]
+        return F.pad(x, (0, 0, 0, 0, self.extra // 2, self.extra - self.extra // 2))
+
 
 class BasicConvBlock(nn.Module):
-    def __init__(self, in_channels, out_channels, stride=1, option='A'):
-        super(BasicConvBlock, self).__init__()
+    '''Two 3x3 convolutions plus a shortcut.
+
+    shortcut='A': original CIFAR ResNet (teacher): convs without bias, zero-padding shortcut.
+    shortcut='B': MLCommons Tiny ResNet-8 (students): convs with bias, 1x1 conv shortcut with
+                  bias and no batch norm, matching the reference student's parameter count.'''
+    def __init__(self, in_channels, out_channels, stride=1, shortcut='A'):
+        super().__init__()
+        bias = shortcut == 'B'
 
         self.features = nn.Sequential(OrderedDict([
-            ('conv1', nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)),
+            ('conv1', nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=bias)),
             ('bn1', nn.BatchNorm2d(out_channels)),
             ('act1', nn.ReLU(inplace=True)),
-            ('conv2', nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)),
+            ('conv2', nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=bias)),
             ('bn2', nn.BatchNorm2d(out_channels))
         ]))
 
-        self.shortcut = nn.Sequential()
-
+        self.shortcut = nn.Identity()
         if stride != 1 or in_channels != out_channels:
-            if option == 'A':
-
-                pad_to_add = out_channels // 4
-                self.shortcut = LambdaLayer(lambda x: F.pad(x[:, :, ::2, ::2], (0,0, 0,0, pad_to_add,pad_to_add, 0,0)))
-
-            if option == 'B':
-                self.shortcut = nn.Sequential(OrderedDict([
-                    ('s_conv1', nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, padding=0, bias=False)),
-                    ('s_bn1', nn.BatchNorm2d(out_channels))
-                ]))
+            if shortcut == 'A':
+                self.shortcut = PadShortcut(in_channels, out_channels)
+            elif shortcut == 'B':
+                self.shortcut = nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, bias=True)
+            else:
+                raise ValueError(f"unknown shortcut {shortcut!r}")
 
     def forward(self, x):
         out = self.features(x)
-        out += self.shortcut(x)
-        out = F.relu(out)
-        return out
+        out = out + self.shortcut(x)
+        return F.relu(out)
+
 
 class Resnet(nn.Module):
-    '''ResNet-56 architecture for CIFAR10 dataset with a shape of 32x32x3'''
-    def __init__(self, block_type, channels, num_blocks):
-        super(Resnet, self).__init__()
+    '''CIFAR ResNet: stride-1 3x3 stem (width channels[0]), no max pool, three stages that
+    downsample at the entry to stages 2 and 3, global average pooling, ten-logit linear layer.'''
+    def __init__(self, channels, num_blocks, shortcut='A', in_channels=3, num_classes=10):
+        super().__init__()
+        bias = shortcut == 'B'
 
-        self.in_channels = 16
+        self.conv0 = nn.Conv2d(in_channels, channels[0], kernel_size=3, stride=1, padding=1, bias=bias)
+        self.bn0 = nn.BatchNorm2d(channels[0])
 
-        self.conv0 = nn.Conv2d(in_channels=3, out_channels=16, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn0 = nn.BatchNorm2d(16)
+        layers, width = [], channels[0]
+        for stage, (out_channels, n) in enumerate(zip(channels, num_blocks)):
+            blocks = []
+            for b in range(n):
+                stride = 2 if (stage > 0 and b == 0) else 1
+                blocks.append(BasicConvBlock(width, out_channels, stride, shortcut))
+                width = out_channels
+            layers.append(nn.Sequential(*blocks))
+        self.block1, self.block2, self.block3 = layers
 
-        #num_bocks = value of n; here, it is 9 and 6n+2=56
-        self.block1 = self.__build_layer(block_type, channels[0], num_blocks[0], starting_stride=1)
-        self.block2 = self.__build_layer(block_type, channels[1] , num_blocks[1], starting_stride=2)
-        self.block3 = self.__build_layer(block_type, channels[2] , num_blocks[2], starting_stride=2)
-
-        self.avgpool = nn.AdaptiveAvgPool2d((1,1))
-        self.linear = nn.Linear(64, 10)
-
-    def __build_layer(self, block_type, out_channels, num_blocks, starting_stride):
-        
-        # stride for the first layer is 2 as to decrease the mapping output size to compensate the calculation complexity bcoz of increase the number of channels
-        stride_list_for_current_block = [starting_stride] + [1]*(num_blocks-1)
-        ''' Above line will generate an array whose first element is starting_stride and it wil have (num_blocks-1) more elements each of value 1'''
-
-        layers = []
-
-        for stride in stride_list_for_current_block:
-            layers.append(block_type(self.in_channels, out_channels, stride))
-            self.in_channels = out_channels
-            # TODO possibly need to add a downsample here at the end of each block
-
-        return nn.Sequential(*layers)
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.linear = nn.Linear(channels[-1], num_classes)
 
     def forward(self, x):
         out = F.relu(self.bn0(self.conv0(x)))
@@ -83,88 +79,125 @@ class Resnet(nn.Module):
         out = self.block2(out)
         out = self.block3(out)
         out = self.avgpool(out)
-        out = out.view(out.size(0),-1)
-        out = self.linear(out)
+        out = torch.flatten(out, 1)
+        return self.linear(out)
 
-        return out
 
-def ResNet56():
-   return Resnet(block_type=BasicConvBlock, channels=[16,32,64], num_blocks=[9,9,9])
+def ResNet56(in_channels=3):
+    '''Teacher, 853,018 parameters.'''
+    return Resnet(channels=[16, 32, 64], num_blocks=[9, 9, 9], shortcut='A', in_channels=in_channels)
 
-def ResNet8_Narrow():
-   return Resnet(block_type=BasicConvBlock, channels=[8,16,32], num_blocks=[1,1,1])
+def ResNet8_Narrow(in_channels=3):
+    '''Primary student, 20,026 parameters.'''
+    return Resnet(channels=[8, 16, 32], num_blocks=[1, 1, 1], shortcut='B', in_channels=in_channels)
 
-def ResNet8_Reference():
-   return Resnet(block_type=BasicConvBlock, channels=[16,32,64], num_blocks=[1,1,1])
+def ResNet8_Reference(in_channels=3):
+    '''MLCommons Tiny reference width, 78,186 parameters.'''
+    return Resnet(channels=[16, 32, 64], num_blocks=[1, 1, 1], shortcut='B', in_channels=in_channels)
 
-def train_model(model:nn.Module, num_epochs:int, optimizer:torch.optim.Optimizer, criterion, parameters, train_loader, val_loader, model_folder):
+ARCHITECTURES = {'resnet56': ResNet56, 'resnet8_narrow': ResNet8_Narrow, 'resnet8_reference': ResNet8_Reference}
 
-  EPOCHS = num_epochs
-  train_examples_num = len(train_loader.dataset)
-  val_examples_num = len(val_loader.dataset)
-  train_costs, val_costs = [], []
 
-  # training phase
-  for epoch in range(EPOCHS):
+def count_parameters(model):
+  return sum(p.numel() for p in model.parameters())
 
-    train_running_loss = 0
-    correct_train = 0
 
-    model.train()
+def pick_amp_dtype(device):
+  '''bf16 on GPUs with native support (compute capability >= 8.0: Ampere/Ada/Hopper, incl. Jetson Orin
+  and RTX 30-series laptops), otherwise None = full fp32. Checks the capability directly because
+  torch.cuda.is_bf16_supported() also returns True when bf16 is only (slowly) emulated.'''
+  if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8:
+    return torch.bfloat16
+  return None
 
-    for inputs, labels in train_loader:
-      inputs, labels = inputs.to(parameters.DEVICE) , labels.to(parameters.DEVICE)
+def autocast(parameters):
+  '''Mixed-precision context from parameters.AMP_DTYPE (None disables it).'''
+  dtype = parameters.AMP_DTYPE
+  return torch.autocast(device_type=parameters.DEVICE.type, dtype=dtype or torch.bfloat16, enabled=dtype is not None)
 
-      '''   
-        for every mini-batch during the training phase we typically want to explicitly set
-        the gradients to zero before starting to do backpropagation
-      '''
+def memory_format(parameters):
+  '''channels_last only pays off together with mixed precision; in fp32 it was much slower.'''
+  return torch.channels_last if parameters.CHANNELS_LAST else torch.contiguous_format
 
-      optimizer.zero_grad()
-      prediction = model(inputs)
-      loss= criterion(prediction, labels)
-      loss.backward()
-      optimizer.step()
 
-      #find the maximum along the row use dim =1 to torch.max()
-      _, predicted_output = torch.max(prediction.data, 1)
+def make_optimizer(model, parameters, num_updates):
+  '''SGD, momentum .9, weight decay 1e-4; LR divided by ten at 50% and 75% of the updates.'''
+  optimizer = torch.optim.SGD(model.parameters(), lr=parameters.LEARNING_RATE, momentum=0.9,
+                              weight_decay=parameters.WEIGHT_DECAY)
+  milestones = [num_updates // 2, (3 * num_updates) // 4]
+  scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=milestones, gamma=0.1)
+  return optimizer, scheduler
 
-      # update the running correct
-      correct_train += (predicted_output == labels).float().sum().item()
 
-      '''
-        Compute batch loss multiply each average batch loss with batch length the batch-length
-        is input.size(0) which gives the number total images in each batch. Essentially I am 
-        un-avereaging the previously calculated Loss
-      '''
-      train_running_loss += loss.item()*inputs.size(0)
+@torch.no_grad()
+def evaluate(model, loader, parameters):
+  '''Returns (accuracy, logits [N,10] float32 on CPU, labels, image ids) in loader order.'''
+  model.eval()
+  fmt = memory_format(parameters)
+  logits, labels, ids = [], [], []
+  for inputs, y, idx in loader:
+    with autocast(parameters):
+      out = model(inputs.contiguous(memory_format=fmt))
+    logits.append(out.float().cpu()); labels.append(y.cpu()); ids.append(idx.cpu())
+  logits, labels, ids = torch.cat(logits), torch.cat(labels), torch.cat(ids)
+  return (logits.argmax(1) == labels).float().mean().item(), logits, labels, ids
 
-    train_epoch_loss = train_running_loss / train_examples_num
-    train_costs.append(train_epoch_loss)
-    train_epoch_accuracy = correct_train / train_examples_num
 
-    val_running_loss = 0
-    correct_val = 0
+def train_model(model:nn.Module, train_stream, parameters, loss_fn, model_folder, dev_loader=None,
+                teacher:nn.Module|None=None, log_every=None):
+  '''Train for exactly len(train_stream) updates; the final checkpoint is kept, no selection.
 
-    model.eval()
-    with torch.no_grad():
-      for inputs_labels in val_loader:
-        inputs, labels = inputs_labels[0].to(parameters.DEVICE) , inputs_labels[1].to(parameters.DEVICE)
+  loss_fn(student_logits, labels, teacher_logits) -> (loss, logged components dict).
+  If a teacher is given it is frozen, kept in eval mode, and sees the same augmented batch.'''
+  num_updates = len(train_stream)
+  log_every = log_every or max(1, num_updates // 20)
+  optimizer, scheduler = make_optimizer(model, parameters, num_updates)
+  fmt = memory_format(parameters)
+  model.to(memory_format=fmt)
+  if teacher is not None:
+    teacher.eval().to(memory_format=fmt)
+    for p in teacher.parameters():
+      p.requires_grad_(False)
+  on_cuda = parameters.DEVICE.type == "cuda"
+  if on_cuda:
+    torch.cuda.reset_peak_memory_stats(parameters.DEVICE)
 
-        prediction = model(inputs)
-        loss = criterion(prediction, labels)
+  running = {}
+  history = []
+  start = time.perf_counter()
+  model.train()
+  for step, (inputs, labels, _) in enumerate(train_stream, start=1):
+    inputs = inputs.contiguous(memory_format=fmt)
+    with autocast(parameters):
+      teacher_logits = None
+      if teacher is not None:
+        with torch.no_grad():
+          teacher_logits = teacher(inputs)
+      student_logits = model(inputs)
+    loss, parts = loss_fn(student_logits.float(), labels,
+                          None if teacher_logits is None else teacher_logits.float())
 
-        _, predicted_output= torch.max(prediction.data, 1)
-        correct_val += (predicted_output == labels).float().sum().item()
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    scheduler.step()
 
-        val_running_loss += loss.item() * inputs.size(0)
+    # accumulate on the device; .item() only when logging to avoid a sync every step
+    for k, v in {'loss': loss.detach(), **parts}.items():
+      running[k] = running.get(k, 0) + v
 
-    val_epoch_loss = val_running_loss / val_examples_num
-    val_costs.append(val_epoch_loss)
-    val_epoch_accuracy = correct_val / val_examples_num
-    print(f"Epoch {epoch+1//EPOCHS}: train-loss = {train_epoch_loss:0.6f} | train-acc = {train_epoch_accuracy:0.6f} | val-loss = {val_epoch_loss:0.6f} | val-acc = {val_epoch_accuracy:0.6f}")
-    torch.save(model.state_dict(),f"{model_folder}/checkpoint_gpu_{epoch+1}")
+    if step % log_every == 0 or step == num_updates:
+      n = log_every if step % log_every == 0 else num_updates % log_every
+      row = {'step': step, 'lr': scheduler.get_last_lr()[0], **{k: (v / n).item() for k, v in running.items()}}
+      running = {}
+      if dev_loader is not None:
+        row['dev_acc'] = evaluate(model, dev_loader, parameters)[0]
+        model.train()
+      history.append(row)
+      mem = f" | peak-mem {torch.cuda.max_memory_allocated(parameters.DEVICE) / 2**20:.0f} MiB" if on_cuda else ""
+      print(" | ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}" for k, v in row.items())
+            + mem + f" | {time.perf_counter() - start:.0f}s", flush=True)
 
-  torch.save(model.state_dict(), f"{model_folder}/final_gpu")
-
-  return train_costs, val_costs
+  torch.save(model.state_dict(), f"{model_folder}/final.pt")
+  print(f"Training time: {time.perf_counter() - start:.1f}s for {num_updates} updates")
+  return history
