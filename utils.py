@@ -41,15 +41,96 @@ def make_weighted_ce_route(weights):
 
 
 def make_kd_route(T=2.0, lam=0.5, target_fn=None):
-    """Ordinary KD. target_fn(soft_targets, teacher_logits, labels) -> soft_targets is the hook
-    for the shuffled-KD control; it must only change the targets, never the CE or weights."""
+    """Ordinary KD. target_fn(soft_targets, teacher_logits, labels) -> (soft_targets, logged parts)
+    is the hook for the shuffled-KD control; it only changes the targets, never the CE or weights."""
     def route(student_logits, labels, teacher_logits):
         q_t = make_soft_targets(teacher_logits, T)
+        extra = {}
         if target_fn is not None:
-            q_t = target_fn(q_t, teacher_logits, labels)
+            q_t, extra = target_fn(q_t, teacher_logits, labels)
         loss, ce, kl = kd_loss(student_logits, q_t, labels, T=T, lam=lam)
-        return loss, {'ce': ce, 'kl': kl}
+        return loss, {'ce': ce, 'kl': kl, **extra}
     return route
+
+
+# ---- shuffled-KD control (research plan, Sec. 03) ----
+
+def within_class_cycle(labels, target_class, generator, identity=False):
+    """src[i]: the image whose target score image i receives.
+
+    Within each non-target class in the batch: shuffle the members, then rotate by one place,
+    so every group of size >= 2 is a single cycle with no fixed points. Singletons and true
+    target positives map to themselves. Runs on the device without a host sync."""
+    B = labels.numel()
+    pos = torch.arange(B, device=labels.device)
+    if identity:
+        return pos
+    keys = torch.rand(B, device=labels.device, generator=generator)
+    order = torch.argsort(labels.double() + keys.double())   # grouped by class, random within class
+    lab = labels[order]
+    starts = torch.ones(B, dtype=torch.bool, device=labels.device)
+    starts[1:] = lab[1:] != lab[:-1]
+    group_start = torch.cummax(torch.where(starts, pos, torch.zeros_like(pos)), 0).values
+    ends = torch.ones(B, dtype=torch.bool, device=labels.device)
+    ends[:-1] = starts[1:]
+    succ = torch.where(ends, group_start, pos + 1)            # next member, wrapping to the group start
+    src = torch.empty_like(pos)
+    src[order] = order[succ]
+    return torch.where(labels == target_class, pos, src)
+
+
+def shuffle_target_scores(q_t, teacher_logits, labels, src, target_class, T=2.0):
+    """q~_{i,c} = b_i = q_{src(i),c}; q~_{i,j} = (1 - b_i) q_{i,j} / (1 - a_i) for j != c, with the
+    fraction computed as a softmax over the nine non-target teacher logits. Rows with src(i) = i
+    (positives, singletons) are returned unchanged."""
+    b = q_t[src, target_class]
+    masked = teacher_logits.detach() / T
+    masked = masked.masked_fill(
+        torch.arange(q_t.size(1), device=q_t.device) == target_class, float('-inf'))
+    q_new = (1 - b)[:, None] * F.softmax(masked, dim=1)
+    q_new[:, target_class] = b
+    moved = src != torch.arange(len(src), device=src.device)
+    return torch.where(moved[:, None], q_new, q_t)
+
+
+def make_shuffle_target_fn(target_class=6, T=2.0, seed=1, identity=False):
+    """target_fn for make_kd_route. Its generator is dedicated (seeded separately from the
+    stream and init seeds) so the batches, crops and flips stay identical to ordinary KD.
+    Logs the fraction of eligible (true-negative) images whose target score changed and the
+    mean absolute change over eligible images."""
+    state = {}
+
+    def target_fn(q_t, teacher_logits, labels):
+        if 'gen' not in state:
+            state['gen'] = torch.Generator(device=labels.device).manual_seed(seed + 2_000_003)
+        src = within_class_cycle(labels, target_class, state['gen'], identity=identity)
+        q_new = shuffle_target_scores(q_t, teacher_logits, labels, src, target_class, T)
+        eligible = (labels != target_class).float()
+        delta = (q_new[:, target_class] - q_t[:, target_class]).abs()
+        n = eligible.sum().clamp_min(1)
+        return q_new, {'shuffle_changed': ((delta > 0).float() * eligible).sum() / n,
+                       'shuffle_abs_change': (delta * eligible).sum() / n}
+    return target_fn
+
+
+def check_shuffle(q_t, q_new, labels, target_class=6, atol=1e-6):
+    """Invariants from the plan: rows sum to one, positive rows unchanged, the sorted target
+    scores within each negative class unchanged, non-target proportions kept per image."""
+    c = target_class
+    out = {'row_sums': torch.allclose(q_new.sum(1), torch.ones_like(q_new[:, 0]), atol=atol),
+           'positives_unchanged': torch.equal(q_new[labels == c], q_t[labels == c])}
+    same_hist = True
+    for k in labels.unique().tolist():
+        if k == c:
+            continue
+        m = labels == k
+        same_hist &= torch.equal(q_new[m, c].sort().values, q_t[m, c].sort().values)
+    out['class_histograms_equal'] = same_hist
+    others = torch.arange(q_t.size(1), device=q_t.device) != c
+    p_old = q_t[:, others] / q_t[:, others].sum(1, keepdim=True)
+    p_new = q_new[:, others] / q_new[:, others].sum(1, keepdim=True)
+    out['proportions_kept'] = torch.allclose(p_old, p_new, atol=1e-4)
+    return out
 
 
 # ---- scores and development thresholds ----
@@ -116,3 +197,21 @@ if __name__ == '__main__':
     lab = np.zeros(5000, bool); lab[:500] = True
     r = select_threshold(sc, lab)
     print('Check 4:', r['fp'] <= 45 and r['fp_looser'] > 45, r)
+
+    # Check 5: shuffle invariants on a realistic batch (one singleton class, a few positives)
+    labels = torch.randint(0, 9, (128,)); labels[labels == 6] = 7
+    labels[labels == 9] = 8; labels[:3] = 6; labels[3] = 9      # class 9 is a singleton
+    t_logits = torch.randn(128, 10) * 3
+    q = make_soft_targets(t_logits, 2.0)
+    src = within_class_cycle(labels, 6, torch.Generator().manual_seed(0))
+    q_new = shuffle_target_scores(q, t_logits, labels, src, 6)
+    ok = check_shuffle(q, q_new, labels)
+    neg_groups = [(labels == k).sum().item() for k in range(10) if k != 6]
+    no_fixed = bool((src[(labels != 6) & (labels != 9)] != torch.arange(128)[(labels != 6) & (labels != 9)]).all())
+    print('Check 5:', all(ok.values()) and no_fixed and (labels[src] == labels).all().item(), ok, 'group sizes', neg_groups)
+
+    # Check 6: identity permutation reproduces the ordinary KD loss exactly
+    s = torch.randn(128, 10)
+    plain = make_kd_route()(s, labels, t_logits)[0]
+    ident = make_kd_route(target_fn=make_shuffle_target_fn(identity=True))(s, labels, t_logits)
+    print('Check 6:', torch.equal(plain, ident[0]), 'changed', ident[1]['shuffle_changed'].item())

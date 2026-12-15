@@ -131,13 +131,12 @@ def make_optimizer(model, parameters, num_updates):
 
 @torch.no_grad()
 def evaluate(model, loader, parameters):
-  '''Returns (accuracy, logits [N,10] float32 on CPU, labels, image ids) in loader order.'''
+  '''Returns (accuracy, logits [N,10] float32 on CPU, labels, image ids) in loader order.
+  Always float32 (no autocast): these are the paired float reference scores.'''
   model.eval()
-  fmt = memory_format(parameters)
   logits, labels, ids = [], [], []
   for inputs, y, idx in loader:
-    with autocast(parameters):
-      out = model(inputs.contiguous(memory_format=fmt))
+    out = model(inputs)
     logits.append(out.float().cpu()); labels.append(y.cpu()); ids.append(idx.cpu())
   logits, labels, ids = torch.cat(logits), torch.cat(labels), torch.cat(ids)
   return (logits.argmax(1) == labels).float().mean().item(), logits, labels, ids
@@ -148,14 +147,15 @@ def train_model(model:nn.Module, train_stream, parameters, loss_fn, model_folder
   '''Train for exactly len(train_stream) updates; the final checkpoint is kept, no selection.
 
   loss_fn(student_logits, labels, teacher_logits) -> (loss, logged components dict).
-  If a teacher is given it is frozen, kept in eval mode, and sees the same augmented batch.'''
+  If a teacher is given it is frozen, kept in eval mode, sees the same augmented batch, and
+  runs in float32 outside autocast (TF32 convolutions follow the PyTorch backend setting).'''
   num_updates = len(train_stream)
   log_every = log_every or max(1, num_updates // 20)
   optimizer, scheduler = make_optimizer(model, parameters, num_updates)
   fmt = memory_format(parameters)
   model.to(memory_format=fmt)
   if teacher is not None:
-    teacher.eval().to(memory_format=fmt)
+    teacher.eval().to(memory_format=torch.contiguous_format)
     for p in teacher.parameters():
       p.requires_grad_(False)
   on_cuda = parameters.DEVICE.type == "cuda"
@@ -167,12 +167,12 @@ def train_model(model:nn.Module, train_stream, parameters, loss_fn, model_folder
   start = time.perf_counter()
   model.train()
   for step, (inputs, labels, _) in enumerate(train_stream, start=1):
+    teacher_logits = None
+    if teacher is not None:
+      with torch.no_grad():
+        teacher_logits = teacher(inputs)
     inputs = inputs.contiguous(memory_format=fmt)
     with autocast(parameters):
-      teacher_logits = None
-      if teacher is not None:
-        with torch.no_grad():
-          teacher_logits = teacher(inputs)
       student_logits = model(inputs)
     loss, parts = loss_fn(student_logits.float(), labels,
                           None if teacher_logits is None else teacher_logits.float())

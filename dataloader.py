@@ -110,12 +110,28 @@ def _to_device(images, targets, ids, device):
     return x, y, torch.as_tensor(ids, dtype=torch.long, device=device)
 
 
+def channel_stats(x, chunk=4096):
+    """Per-channel mean and (population) std of uint8 NCHW images already on the device,
+    accumulated in float64 chunk by chunk, so no full float copy of the pool is ever made."""
+    total = torch.zeros(x.size(1), dtype=torch.float64, device=x.device)
+    total_sq = torch.zeros_like(total)
+    for k in range(0, len(x), chunk):
+        xb = x[k:k + chunk].double().div_(255)
+        total += xb.sum(dim=(0, 2, 3))
+        total_sq += xb.square().sum(dim=(0, 2, 3))
+    n = x.size(0) * x.size(2) * x.size(3)
+    mean = total / n
+    std = (total_sq / n - mean.square()).sqrt()
+    return mean.float().view(1, -1, 1, 1), std.float().view(1, -1, 1, 1)
+
+
 def load_cifar10(device, pool, draw_seed, stream_seed, num_updates, batch_size=128,
-                 target_class=FROG, n_target=100, split_seed=42, root="./data"):
+                 target_class=FROG, n_target=100, split_seed=42, root="./data", mean_std=None):
     """Training stream for `pool` ('native' or 'scarce'), plus dev and test loaders.
 
     Normalization uses the per-channel mean/std of the training pool, so paired methods on one
-    pool share it. Image ids are indices into the official train (dev) or test set."""
+    pool share it; pass mean_std=(mean, std) to reuse saved values instead. Image ids are
+    indices into the official train (dev) or test set."""
     if pool not in ("native", "scarce"):
         raise ValueError(f"pool must be 'native' or 'scarce', got {pool!r}")
     train_set = datasets.CIFAR10(root, download=True, train=True)
@@ -126,12 +142,14 @@ def load_cifar10(device, pool, draw_seed, stream_seed, num_updates, batch_size=1
         y_all, target_class, n_target, split_seed=split_seed, draw_seed=draw_seed)
     train_idx = native_idx if pool == "native" else scarce_idx
 
-    pixels = train_set.data[train_idx].reshape(-1, 3) / 255.0
-    mean = torch.tensor(pixels.mean(0), dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    std = torch.tensor(pixels.std(0), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    train_x, train_y, train_ids = _to_device(train_set.data[train_idx], y_all[train_idx], train_idx, device)
+    if mean_std is None:
+        mean, std = channel_stats(train_x)
+    else:
+        mean, std = (torch.as_tensor(np.asarray(v), dtype=torch.float32, device=device).view(1, -1, 1, 1)
+                     for v in mean_std)
 
-    train = TrainStream(*_to_device(train_set.data[train_idx], y_all[train_idx], train_idx, device),
-                        mean, std, batch_size, num_updates, stream_seed)
+    train = TrainStream(train_x, train_y, train_ids, mean, std, batch_size, num_updates, stream_seed)
     dev = EvalLoader(*_to_device(train_set.data[dev_idx], y_all[dev_idx], dev_idx, device), mean, std)
     test = EvalLoader(*_to_device(test_set.data, test_set.targets, np.arange(len(test_set.targets)), device),
                       mean, std)
