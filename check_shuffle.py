@@ -15,10 +15,10 @@ import numpy as np
 import torch
 
 from dataloader import load_cifar10, FROG
-from model import ARCHITECTURES, autocast
-from main import Config
+from model import ARCHITECTURES, autocast, strict_fp32
+from main import Config, saved_mean_std
 from utils import (make_soft_targets, make_kd_route, make_shuffle_target_fn, within_class_cycle,
-                   shuffle_target_scores, check_shuffle)
+                   shuffle_target_scores, check_shuffle, file_sha256)
 
 
 def main():
@@ -32,10 +32,16 @@ def main():
     config = Config(seed=args.seed, pool=args.pool)
     c, T = config.TARGET_CLASS, config.KD_T
     seed_dir = Path(args.out) / args.pool / f"seed{args.seed}"
+    mean_std = saved_mean_std(seed_dir)
+    if mean_std is None:
+        raise SystemExit(f"{seed_dir / 'split.npz'} not found")
+    # the saved normalization, so inputs match the students' training stream exactly
     train, _, _, _ = load_cifar10(config.DEVICE, args.pool, draw_seed=args.seed, stream_seed=args.seed,
-                                  num_updates=args.batches, batch_size=config.BATCH_SIZE_TRAIN, target_class=c)
+                                  num_updates=args.batches, batch_size=config.BATCH_SIZE_TRAIN, target_class=c,
+                                  mean_std=mean_std)
+    teacher_path = seed_dir / "resnet56_ce" / "final.pt"
     teacher = ARCHITECTURES['resnet56']()
-    teacher.load_state_dict(torch.load(seed_dir / "resnet56_ce" / "final.pt"))
+    teacher.load_state_dict(torch.load(teacher_path))
     teacher.to(config.DEVICE).eval()
     student = ARCHITECTURES['resnet8_narrow']().to(config.DEVICE).eval()
 
@@ -46,7 +52,8 @@ def main():
 
     with torch.no_grad():
         for inputs, labels, _ in train:
-            t_logits = teacher(inputs)                     # float32, as in training
+            with strict_fp32():
+                t_logits = teacher(inputs)                 # true float32, as in training
             with autocast(config):
                 s_logits = student(inputs).float()
             q = make_soft_targets(t_logits, T)
@@ -70,7 +77,8 @@ def main():
             rel_change.append(((a - b).abs() / a.clamp_min(1e-12)).cpu())
 
     rel = torch.cat(rel_change).numpy()
-    print(f"{args.batches} batches of {config.BATCH_SIZE_TRAIN}, pool {args.pool}, seed {args.seed}")
+    print(f"{args.batches} batches of {config.BATCH_SIZE_TRAIN}, pool {args.pool}, seed {args.seed}, "
+          f"teacher {file_sha256(teacher_path)[:12]}")
     for k, n in failures.items():
         print(f"  {k:22s} {'ok' if n == 0 else f'FAILED in {n} batches'}")
     print(f"  {'no fixed points':22s} {'ok' if fixed_points == 0 else f'FAILED ({fixed_points})'}")

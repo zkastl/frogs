@@ -21,7 +21,7 @@ import torch
 from dataloader import load_cifar10, FROG, UPDATES_PER_NATIVE_EPOCH
 from model import ARCHITECTURES, count_parameters, train_model, evaluate, pick_amp_dtype
 from utils import (ce_route, make_kd_route, make_shuffle_target_fn, make_weighted_ce_route, class_weights,
-                   target_scores, select_threshold)
+                   target_scores, select_threshold, file_sha256)
 
 
 class Config:
@@ -55,9 +55,10 @@ def provenance(config):
         'device': torch.cuda.get_device_name(config.DEVICE) if on_cuda else platform.processor() or 'cpu',
         'torch': torch.__version__, 'cuda': torch.version.cuda, 'cudnn': torch.backends.cudnn.version(),
         'python': platform.python_version(), 'platform': platform.platform(),
-        'student_amp': str(config.AMP_DTYPE), 'channels_last': config.CHANNELS_LAST,
-        'teacher_precision': 'float32', 'eval_precision': 'float32',
-        'cudnn_allow_tf32': torch.backends.cudnn.allow_tf32,
+        # train_amp applies to whichever model this run trains (teacher fits included)
+        'train_amp': str(config.AMP_DTYPE), 'channels_last': config.CHANNELS_LAST,
+        'kd_teacher_forward_precision': 'float32, TF32 off', 'eval_precision': 'float32, TF32 off',
+        'train_cudnn_allow_tf32': torch.backends.cudnn.allow_tf32,
         'cudnn_deterministic': torch.backends.cudnn.deterministic,
         'git_commit': commit, 'git_dirty': dirty,
         'time': datetime.datetime.now().isoformat(timespec='seconds'),
@@ -71,7 +72,8 @@ def score_dev(model, dev, config, run_dir, meta):
     is_pos = (labels == config.TARGET_CLASS).numpy()
     np.savez(run_dir / "dev_scores.npz", image_id=ids.numpy(), label=labels.numpy(), logits=logits.numpy(), score=scores)
     thr = select_threshold(scores, is_pos, max_fp=45)
-    summary = {**meta, 'parameters': count_parameters(model), 'dev_acc': dev_acc, **thr}
+    summary = {**meta, 'parameters': count_parameters(model), 'weights_sha256': file_sha256(run_dir / "final.pt"),
+               'dev_acc': dev_acc, **thr}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
     print(f"dev: cutoff {thr['cutoff']:.6g} | frogs {thr['tp']}/{thr['n_pos']} | false alarms {thr['fp']}/{thr['n_neg']} "
           f"(looser {thr['fp_looser']}, stricter {thr['fp_stricter']}) | acc {dev_acc:.4f}")
@@ -127,6 +129,10 @@ def main():
     run_dir = seed_dir / f"{args.arch}_{args.route}"
     if (run_dir / "final.pt").exists() and not args.overwrite:
         raise SystemExit(f"{run_dir} already has a finished run; pass --overwrite to replace it")
+    if args.overwrite and args.arch == 'resnet56' and (run_dir / "final.pt").exists():
+        students = sorted(d.name for d in seed_dir.glob("*kd") if (d / "final.pt").exists())
+        if students:
+            print(f"warning: retraining the teacher makes these students stale: {', '.join(students)}")
     run_dir.mkdir(parents=True, exist_ok=True)
 
     # the same seed draws the scarce frogs and the minibatch order/augmentation for every route;
@@ -142,7 +148,7 @@ def main():
     print(f"device {config.DEVICE} | amp {config.AMP_DTYPE} | {args.arch}: {count_parameters(model):,} parameters | "
           f"{config.NUM_UPDATES} updates")
 
-    teacher = None
+    teacher, teacher_record = None, None
     if args.route == 'ce':
         loss_fn = ce_route
     elif args.route == 'weighted_ce':
@@ -156,6 +162,13 @@ def main():
         teacher = ARCHITECTURES['resnet56']()
         teacher.load_state_dict(torch.load(teacher_path))
         teacher.to(config.DEVICE)
+        teacher_record = {'path': str(teacher_path), 'sha256': file_sha256(teacher_path)}
+        teacher_summary = teacher_path.parent / "summary.json"
+        if teacher_summary.exists():
+            saved = json.loads(teacher_summary.read_text()).get('weights_sha256')
+            if saved is not None and saved != teacher_record['sha256']:
+                raise SystemExit(f"{teacher_path} does not match its summary.json hash; rescore or retrain the teacher")
+        print(f"teacher {teacher_record['sha256'][:12]}")
         target_fn = None
         if args.route == 'shuffled_kd':
             target_fn = make_shuffle_target_fn(config.TARGET_CLASS, T=config.KD_T, seed=args.seed)
@@ -163,6 +176,8 @@ def main():
 
     meta = {'arch': args.arch, 'route': args.route, 'pool': args.pool, 'seed': args.seed,
             'updates': config.NUM_UPDATES, **provenance(config)}
+    if teacher_record is not None:
+        meta['teacher'] = teacher_record
     history = train_model(model, train, config, loss_fn, run_dir, dev_loader=dev, teacher=teacher)
     (run_dir / "history.json").write_text(json.dumps(history, indent=1))
     score_dev(model, dev, config, run_dir, meta)
