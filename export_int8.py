@@ -34,7 +34,7 @@ from torch.ao.quantization.fx.custom_config import PrepareCustomConfig
 from torch.ao.quantization.quantize_fx import prepare_fx, convert_fx
 
 from model import ARCHITECTURES, count_parameters
-from utils import select_threshold
+from utils import select_threshold, check_teacher
 
 ENGINE = 'qnnpack'
 CALIBRATION_SIZE = 1000
@@ -153,6 +153,7 @@ def export(args):
     torch.backends.quantized.engine = ENGINE
     run_dir = Path(args.run)
     split, summary, images, labels, calib, dev_ids, float_dev = load_inputs(run_dir, args.data)
+    teacher_sha256 = check_teacher(summary, run_dir.parent)   # refuses a student whose teacher has changed
     target = 6 if 'target_class' not in summary else summary['target_class']
     mean, std = split['mean'], split['std']
 
@@ -198,6 +199,7 @@ def export(args):
     result = {
         'arch': summary['arch'], 'route': summary['route'], 'pool': summary['pool'], 'seed': summary['seed'],
         'parameters': count_parameters(model.model),
+        'float_weights_sha256': summary.get('weights_sha256'), 'teacher_sha256': teacher_sha256,
         'quantization': {'method': 'FX post-training static', 'engine': ENGINE,
                          'qconfig': 'get_default_qconfig_mapping("qnnpack")',
                          'calibration_images': int(len(calib)),

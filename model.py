@@ -1,3 +1,4 @@
+import contextlib
 import time
 import torch
 import torch.nn.functional as F
@@ -120,6 +121,20 @@ def memory_format(parameters):
   return torch.channels_last if parameters.CHANNELS_LAST else torch.contiguous_format
 
 
+@contextlib.contextmanager
+def strict_fp32():
+  '''True float32 inside the block: TF32 off for cuDNN convolutions and CUDA matmuls (cuDNN allows TF32
+  by default on Ampere and newer). Used for evaluation and the KD teacher's forward pass only, so student
+  training (bf16 autocast) is unchanged. The previous settings are restored on exit.'''
+  prev = torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32
+  torch.backends.cudnn.allow_tf32 = False
+  torch.backends.cuda.matmul.allow_tf32 = False
+  try:
+    yield
+  finally:
+    torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = prev
+
+
 def make_optimizer(model, parameters, num_updates):
   '''SGD, momentum .9, weight decay 1e-4; LR divided by ten at 50% and 75% of the updates.'''
   optimizer = torch.optim.SGD(model.parameters(), lr=parameters.LEARNING_RATE, momentum=0.9,
@@ -132,11 +147,12 @@ def make_optimizer(model, parameters, num_updates):
 @torch.no_grad()
 def evaluate(model, loader, parameters):
   '''Returns (accuracy, logits [N,10] float32 on CPU, labels, image ids) in loader order.
-  Always float32 (no autocast): these are the paired float reference scores.'''
+  Always true float32 (no autocast, no TF32): these are the paired float reference scores.'''
   model.eval()
   logits, labels, ids = [], [], []
   for inputs, y, idx in loader:
-    out = model(inputs)
+    with strict_fp32():
+      out = model(inputs)
     logits.append(out.float().cpu()); labels.append(y.cpu()); ids.append(idx.cpu())
   logits, labels, ids = torch.cat(logits), torch.cat(labels), torch.cat(ids)
   return (logits.argmax(1) == labels).float().mean().item(), logits, labels, ids
@@ -148,7 +164,7 @@ def train_model(model:nn.Module, train_stream, parameters, loss_fn, model_folder
 
   loss_fn(student_logits, labels, teacher_logits) -> (loss, logged components dict).
   If a teacher is given it is frozen, kept in eval mode, sees the same augmented batch, and
-  runs in float32 outside autocast (TF32 convolutions follow the PyTorch backend setting).'''
+  runs in true float32 outside autocast (TF32 off, see strict_fp32).'''
   num_updates = len(train_stream)
   log_every = log_every or max(1, num_updates // 20)
   optimizer, scheduler = make_optimizer(model, parameters, num_updates)
@@ -169,7 +185,7 @@ def train_model(model:nn.Module, train_stream, parameters, loss_fn, model_folder
   for step, (inputs, labels, _) in enumerate(train_stream, start=1):
     teacher_logits = None
     if teacher is not None:
-      with torch.no_grad():
+      with torch.no_grad(), strict_fp32():
         teacher_logits = teacher(inputs)
     inputs = inputs.contiguous(memory_format=fmt)
     with autocast(parameters):

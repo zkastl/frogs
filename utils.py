@@ -1,6 +1,31 @@
+import hashlib
+
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+
+def file_sha256(path):
+    """SHA-256 of a file's bytes (checkpoint identity for provenance)."""
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_teacher(summary, seed_dir):
+    """For a run distilled from a teacher: the teacher file must still be the one it was trained with.
+    Returns None for runs without a teacher; raises SystemExit on a mismatch or a missing record."""
+    if 'kd' not in summary.get('route', ''):
+        return None
+    recorded = summary.get('teacher', {}).get('sha256')
+    if recorded is None:
+        raise SystemExit(f"{summary['route']} run has no recorded teacher hash (trained before hashes were kept)")
+    current = file_sha256(seed_dir / 'resnet56_ce' / 'final.pt')
+    if current != recorded:
+        raise SystemExit(f"teacher changed since this student was trained: recorded {recorded[:12]}, now {current[:12]}")
+    return recorded
 
 
 def make_soft_targets(teacher_logits, temperature):
