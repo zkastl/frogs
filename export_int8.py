@@ -39,6 +39,8 @@ from utils import select_threshold, check_teacher
 ENGINE = 'qnnpack'
 CALIBRATION_SIZE = 1000
 CALIBRATION_SEED = 20261215
+LATENCY_WARMUP = 100
+LATENCY_REPEATS = 2000
 
 
 def load_cifar10_train(root):
@@ -227,9 +229,65 @@ def export(args):
           f"package {len(packaged):,} B")
 
 
+def _percentiles_ms(ns):
+    ms = np.asarray(ns, dtype=np.float64) / 1e6
+    return {'median': round(float(np.median(ms)), 4), 'p90': round(float(np.percentile(ms, 90)), 4),
+            'p99': round(float(np.percentile(ms, 99)), 4), 'mean': round(float(ms.mean()), 4),
+            'min': round(float(ms.min()), 4), 'max': round(float(ms.max()), 4)}
+
+
+def measure_latency(scripted, images_nhwc, mean, std, target, warmup=LATENCY_WARMUP, repeats=LATENCY_REPEATS):
+    """Batch-1 latency, the deployed case: one camera frame at a time.
+
+    model_only: forward pass on an already-normalized float input (quantize -> int8 network -> softmax code).
+    end_to_end: uint8 HWC image -> float normalization -> forward pass -> frog code, as deployed.
+    Images cycle through the development set; each timing is a single call (perf_counter_ns).
+    """
+    n = len(images_nhwc)
+    mean_t = torch.as_tensor(mean, dtype=torch.float32).view(1, -1, 1, 1)
+    std_t = torch.as_tensor(std, dtype=torch.float32).view(1, -1, 1, 1)
+    x_norm = normalize(images_nhwc[:min(n, repeats)], mean, std)
+    model_ns, e2e_ns = [], []
+    with torch.no_grad():
+        for k in range(warmup):
+            scripted(x_norm[k % len(x_norm)][None])
+        for k in range(repeats):
+            x = x_norm[k % len(x_norm)][None]
+            t0 = time.perf_counter_ns()
+            scripted(x)
+            model_ns.append(time.perf_counter_ns() - t0)
+        for k in range(repeats):
+            img = images_nhwc[k % n]
+            t0 = time.perf_counter_ns()
+            x = torch.from_numpy(img).permute(2, 0, 1)[None].float().div_(255).sub_(mean_t).div_(std_t)
+            int(scripted(x).int_repr()[0, target])
+            e2e_ns.append(time.perf_counter_ns() - t0)
+    return {'batch': 1, 'warmup_calls': warmup, 'timed_calls': repeats, 'threads': torch.get_num_threads(),
+            'model_only_ms': _percentiles_ms(model_ns), 'end_to_end_ms': _percentiles_ms(e2e_ns),
+            'throughput_images_per_s_batch1': round(1e9 / float(np.median(model_ns)), 1)}
+
+
+def power_state():
+    """Best effort: Jetson power mode and CPU governor; None where unavailable (e.g. on a host)."""
+    import subprocess
+    state = {}
+    try:
+        out = subprocess.run(['nvpmodel', '-q'], capture_output=True, text=True, timeout=5)
+        state['nvpmodel'] = out.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        state['nvpmodel'] = None
+    try:
+        state['cpu0_governor'] = Path('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor').read_text().strip()
+    except OSError:
+        state['cpu0_governor'] = None
+    return state
+
+
 def verify(args):
-    """On the device: the packaged model must reproduce the host's int8 codes and decisions."""
+    """On the device: the packaged model must reproduce the host's int8 codes and decisions, then time it."""
     torch.backends.quantized.engine = ENGINE
+    if args.threads:
+        torch.set_num_threads(args.threads)
     run_dir = Path(args.run)
     split, summary, images, labels, _calib, dev_ids, _ = load_inputs(run_dir, args.data)
     host = np.load(run_dir / 'dev_scores_int8.npz')
@@ -246,9 +304,11 @@ def verify(args):
     report = {'images': int(len(dev_ids)), 'identical_code_rows': same_codes, 'identical_decisions': same_decisions,
               'max_code_difference': int(np.abs(codes.astype(int) - host['codes'].astype(int)).max()),
               'scale_zero_point_match': bool(np.isclose(scale, float(host['scale'])) and zp == int(host['zero_point'])),
-              'device_dev_seconds': round(seconds, 3), 'device_process_peak_rss_mib': process_peak_rss_mib(),
-              'environment': environment()}
-    (run_dir / f"verify_int8_{platform.machine()}.json").write_text(json.dumps(report, indent=1))
+              'device_dev_seconds_batch500': round(seconds, 3),
+              'latency': measure_latency(scripted, images[dev_ids], split['mean'], split['std'], target),
+              'device_process_peak_rss_mib': process_peak_rss_mib(),
+              'power_state': power_state(), 'environment': environment()}
+    (run_dir / f"verify_int8_{platform.machine()}_t{torch.get_num_threads()}.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 
 
@@ -257,12 +317,13 @@ def main():
     p.add_argument('mode', choices=['export', 'verify'])
     p.add_argument('--run', required=True, nargs='+', help='run directories (with final.pt and summary.json)')
     p.add_argument('--data', default='./data')
+    p.add_argument('--threads', type=int, default=0, help='verify: CPU threads for inference (0 = PyTorch default)')
     args = p.parse_args()
     if ENGINE not in torch.backends.quantized.supported_engines:
         raise SystemExit(f"this PyTorch build lacks the {ENGINE} engine "
                          f"(has {torch.backends.quantized.supported_engines}); run under Linux or on the device")
     for run in args.run:
-        (export if args.mode == 'export' else verify)(argparse.Namespace(run=run, data=args.data))
+        (export if args.mode == 'export' else verify)(argparse.Namespace(run=run, data=args.data, threads=args.threads))
 
 
 if __name__ == '__main__':
