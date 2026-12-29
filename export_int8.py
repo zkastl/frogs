@@ -5,11 +5,16 @@ Run where PyTorch has the qnnpack engine (Linux x86 host such as WSL, or the Ori
     python export_int8.py export --run runs/scarce/seed1/resnet8_narrow_ce
     python export_int8.py verify --run runs/scarce/seed1/resnet8_narrow_ce   # on the device
 
+--score logit (default): the network ends at its int8 logits; the score is log-softmax of the ten dequantized
+  logits (same ranking as softmax, much finer steps near a ~1% FPR cutoff). Files carry a _logit suffix.
+--score softmax: the network ends in a quantized softmax; the score is the frog code (1/256 steps); unsuffixed files.
+  Kept for comparison: at a ~1% FPR cutoff its codes are too coarse (cutoffs land on codes 2-9).
+
 Export (research plan, Sec. 02, adapted to the Orin Nano CPU):
   * PyTorch FX post-training static quantization, qnnpack backend, default qnnpack qconfig.
-  * The ten-class softmax is part of the exported model; the score is the target component of
-    its quantized output code (scale and zero point logged). Thresholds are chosen on these
-    integer codes, ties kept together.
+  * The network's output (int8 logits, or the softmax) stays quantized; the device reads its codes
+    (scale and zero point logged) and computes the frog score from them. Thresholds are chosen on
+    these scores, ties kept together.
   * Calibration: a fixed, unaugmented subset of the seed's *scarce* training pool, shared by
     every student of that seed, so the 4,400 excluded frogs never reach the quantizer.
   * Input normalization stays a float preprocessing step with the training pool's mean/std.
@@ -78,6 +83,27 @@ class WithSoftmax(nn.Module):
 
     def forward(self, x):
         return self.softmax(self.model(x))
+
+
+SCORES = {
+    'softmax': {'suffix': '', 'what': 'softmax output code of the target class (uint8, steps of 1/256)'},
+    'logit': {'suffix': '_logit',
+              'what': 'log-softmax of the dequantized int8 logits, target class (float64, computed after the network)'},
+}
+
+
+def frog_scores(codes, scale, zero_point, target, score):
+    """Deployed frog score from the network's output codes, plus the threshold step (1 for integer codes)."""
+    if score == 'softmax':
+        return codes[:, target].astype(np.int64), 1
+    z = (codes.astype(np.float64) - zero_point) * scale
+    m = z.max(1, keepdims=True)
+    return z[:, target] - (m[:, 0] + np.log(np.exp(z - m).sum(1))), None
+
+
+def frog_probability(scores, scale, zero_point, score):
+    """The score as a probability, to compare with the float model's softmax score."""
+    return (scores - zero_point) * scale if score == 'softmax' else np.exp(scores)
 
 
 def run_codes(qmodel, x, batch=500):
@@ -159,15 +185,17 @@ def export(args):
     target = 6 if 'target_class' not in summary else summary['target_class']
     mean, std = split['mean'], split['std']
 
-    model = ARCHITECTURES[summary['arch']]()
-    model.load_state_dict(torch.load(run_dir / 'final.pt', map_location='cpu'))
-    model = WithSoftmax(model).eval()
+    score, suffix = args.score, SCORES[args.score]['suffix']
+
+    base = ARCHITECTURES[summary['arch']]()
+    base.load_state_dict(torch.load(run_dir / 'final.pt', map_location='cpu'))
+    model = (WithSoftmax(base) if score == 'softmax' else base).eval()
 
     x_cal = normalize(images[calib], mean, std)
     x_dev = normalize(images[dev_ids], mean, std)
 
     qconfig_mapping = get_default_qconfig_mapping(ENGINE)
-    # keep the softmax output quantized: the deployed score is its integer code
+    # keep the network output (softmax or logits) quantized: the device reads its integer codes
     prepare_config = PrepareCustomConfig().set_output_quantized_indexes([0])
     prepared = prepare_fx(model, qconfig_mapping, example_inputs=(x_cal[:1],),
                           prepare_custom_config=prepare_config)
@@ -180,7 +208,7 @@ def export(args):
     scripted = torch.jit.freeze(scripted)
     buf = io.BytesIO(); torch.jit.save(scripted, buf)
     packaged = buf.getvalue()
-    (run_dir / 'int8_model.pt').write_bytes(packaged)
+    (run_dir / f'int8{suffix}_model.pt').write_bytes(packaged)
 
     start = time.perf_counter()
     codes, (scale, zero_point) = run_codes(scripted, x_dev)
@@ -189,18 +217,29 @@ def export(args):
     assert np.array_equal(codes, eager_codes), 'TorchScript package disagrees with the converted model'
 
     y = labels[dev_ids]
-    score_codes = codes[:, target].astype(np.int64)
-    thr = select_threshold(score_codes, y == target, max_fp=45, step=1)
-    np.savez(run_dir / 'dev_scores_int8.npz', image_id=dev_ids, label=y, codes=codes,
-             score_code=score_codes, scale=scale, zero_point=zero_point)
+    scores, step = frog_scores(codes, scale, zero_point, target, score)
+    thr = select_threshold(scores, y == target, max_fp=45, step=step)
+    score_key = 'score_code' if score == 'softmax' else 'score'
+    np.savez(run_dir / f'dev_scores_int8{suffix}.npz', image_id=dev_ids, label=y, codes=codes,
+             **{score_key: scores}, scale=scale, zero_point=zero_point)
 
     float_scores = float_dev['score']
     float_argmax = float_dev['logits'].argmax(1)
     int8_argmax = codes.argmax(1)
     neg = y != target
+    extra = {}
+    if score == 'softmax':
+        extra = {'threshold_code': thr['cutoff'], 'negatives_at_code_zero': int((scores[neg] == 0).sum())}
+    else:
+        logit_codes = codes[:, target].astype(np.int64)    # integer-only alternative: frog logit code alone
+        t = select_threshold(logit_codes, y == target, max_fp=45, step=1)
+        extra = {'alternative_target_logit_code': {
+            'what': 'target logit code alone (integer; ranks differently from softmax)',
+            'threshold_code': t['cutoff'], **{k: v for k, v in t.items() if k != 'cutoff'},
+            'distinct_codes_on_negatives': int(len(np.unique(logit_codes[neg])))}}
     result = {
         'arch': summary['arch'], 'route': summary['route'], 'pool': summary['pool'], 'seed': summary['seed'],
-        'parameters': count_parameters(model.model),
+        'score': score, 'parameters': count_parameters(base),
         'float_weights_sha256': summary.get('weights_sha256'), 'teacher_sha256': teacher_sha256,
         'quantization': {'method': 'FX post-training static', 'engine': ENGINE,
                          'qconfig': 'get_default_qconfig_mapping("qnnpack")',
@@ -208,22 +247,22 @@ def export(args):
                          'calibration_ids_sha256': hashlib.sha256(calib.tobytes()).hexdigest()[:16],
                          'calibration_source': 'scarce pool of this seed, unaugmented',
                          'output_scale': scale, 'output_zero_point': zero_point,
-                         'score': f'softmax output code of class {target}'},
-        'threshold_code': thr['cutoff'], **{k: v for k, v in thr.items() if k != 'cutoff'},
-        'distinct_score_codes_on_negatives': int(len(np.unique(score_codes[neg]))),
-        'negatives_at_code_zero': int((score_codes[neg] == 0).sum()),
+                         'score': f"{SCORES[score]['what']}; class {target}"},
+        'threshold': thr['cutoff'], **{k: v for k, v in thr.items() if k != 'cutoff'}, **extra,
+        'distinct_scores_on_negatives': int(len(np.unique(scores[neg]))),
         'float_vs_int8': {'argmax_agreement': float((float_argmax == int8_argmax).mean()),
-                          'mean_abs_score_difference': float(np.abs((score_codes - zero_point) * scale - float_scores).mean()),
+                          'mean_abs_probability_difference':
+                              float(np.abs(frog_probability(scores, scale, zero_point, score) - float_scores).mean()),
                           'decision_agreement_at_own_thresholds':
-                              float(((float_scores >= summary['cutoff']) == (score_codes >= thr['cutoff'])).mean()),
+                              float(((float_scores >= summary['cutoff']) == (scores >= thr['cutoff'])).mean()),
                           'float_tp': summary['tp'], 'float_fp': summary['fp']},
         'memory': memory_ledger(qmodel, len(packaged), x_dev),
         'host_process_peak_rss_mib': process_peak_rss_mib(),
         'host_dev_seconds': round(seconds, 3),
         'environment': environment(),
     }
-    (run_dir / 'summary_int8.json').write_text(json.dumps(result, indent=1))
-    print(f"{run_dir}: int8 code cutoff {thr['cutoff']:.0f} (scale {scale:.6g}, zp {zero_point}) | "
+    (run_dir / f'summary_int8{suffix}.json').write_text(json.dumps(result, indent=1))
+    print(f"{run_dir} [{score}]: cutoff {thr['cutoff']:.6g} (scale {scale:.6g}, zp {zero_point}) | "
           f"frogs {thr['tp']}/{thr['n_pos']} | false alarms {thr['fp']}/{thr['n_neg']} "
           f"(looser {thr['fp_looser']}, stricter {thr['fp_stricter']}) | float was {summary['tp']}/{summary['fp']} | "
           f"package {len(packaged):,} B")
@@ -236,11 +275,13 @@ def _percentiles_ms(ns):
             'min': round(float(ms.min()), 4), 'max': round(float(ms.max()), 4)}
 
 
-def measure_latency(scripted, images_nhwc, mean, std, target, warmup=LATENCY_WARMUP, repeats=LATENCY_REPEATS):
+def measure_latency(scripted, images_nhwc, mean, std, target, score='softmax',
+                    warmup=LATENCY_WARMUP, repeats=LATENCY_REPEATS):
     """Batch-1 latency, the deployed case: one camera frame at a time.
 
-    model_only: forward pass on an already-normalized float input (quantize -> int8 network -> softmax code).
-    end_to_end: uint8 HWC image -> float normalization -> forward pass -> frog code, as deployed.
+    model_only: forward pass on an already-normalized float input (quantize -> int8 network -> output codes).
+    end_to_end: uint8 HWC image -> float normalization -> forward pass -> frog score, as deployed
+    (softmax: the target code; logit: log-softmax of the dequantized logits, target entry).
     Images cycle through the development set; each timing is a single call (perf_counter_ns).
     """
     n = len(images_nhwc)
@@ -260,7 +301,11 @@ def measure_latency(scripted, images_nhwc, mean, std, target, warmup=LATENCY_WAR
             img = images_nhwc[k % n]
             t0 = time.perf_counter_ns()
             x = torch.from_numpy(img).permute(2, 0, 1)[None].float().div_(255).sub_(mean_t).div_(std_t)
-            int(scripted(x).int_repr()[0, target])
+            out = scripted(x)
+            if score == 'softmax':
+                int(out.int_repr()[0, target])
+            else:
+                float(torch.log_softmax(out.dequantize().double(), dim=1)[0, target])
             e2e_ns.append(time.perf_counter_ns() - t0)
     return {'batch': 1, 'warmup_calls': warmup, 'timed_calls': repeats, 'threads': torch.get_num_threads(),
             'model_only_ms': _percentiles_ms(model_ns), 'end_to_end_ms': _percentiles_ms(e2e_ns),
@@ -289,26 +334,32 @@ def verify(args):
     if args.threads:
         torch.set_num_threads(args.threads)
     run_dir = Path(args.run)
-    split, summary, images, labels, _calib, dev_ids, _ = load_inputs(run_dir, args.data)
-    host = np.load(run_dir / 'dev_scores_int8.npz')
-    host_summary = json.loads((run_dir / 'summary_int8.json').read_text())
-    scripted = torch.jit.load(str(run_dir / 'int8_model.pt'))
+    split, summary, images, _labels, _calib, dev_ids, _ = load_inputs(run_dir, args.data)
+    score, suffix = args.score, SCORES[args.score]['suffix']
+    host = np.load(run_dir / f'dev_scores_int8{suffix}.npz')
+    host_summary = json.loads((run_dir / f'summary_int8{suffix}.json').read_text())
+    scripted = torch.jit.load(str(run_dir / f'int8{suffix}_model.pt'))
     x_dev = normalize(images[dev_ids], split['mean'], split['std'])
     start = time.perf_counter()
     codes, (scale, zp) = run_codes(scripted, x_dev)
     seconds = time.perf_counter() - start
-    cutoff = host_summary['threshold_code']
+    cutoff = host_summary.get('threshold', host_summary.get('threshold_code'))
     target = 6 if 'target_class' not in summary else summary['target_class']
+    device_scores, _ = frog_scores(codes, scale, zp, target, score)
+    host_scores = host['score_code'] if score == 'softmax' else host['score']
     same_codes = int((codes == host['codes']).all(1).sum())
-    same_decisions = int(((codes[:, target] >= cutoff) == (host['score_code'] >= cutoff)).sum())
-    report = {'images': int(len(dev_ids)), 'identical_code_rows': same_codes, 'identical_decisions': same_decisions,
+    same_decisions = int(((device_scores >= cutoff) == (host_scores >= cutoff)).sum())
+    report = {'score': score, 'images': int(len(dev_ids)), 'identical_code_rows': same_codes,
+              'identical_decisions': same_decisions,
               'max_code_difference': int(np.abs(codes.astype(int) - host['codes'].astype(int)).max()),
+              'max_score_difference': float(np.abs(device_scores.astype(np.float64) - host_scores).max()),
               'scale_zero_point_match': bool(np.isclose(scale, float(host['scale'])) and zp == int(host['zero_point'])),
               'device_dev_seconds_batch500': round(seconds, 3),
-              'latency': measure_latency(scripted, images[dev_ids], split['mean'], split['std'], target),
+              'latency': measure_latency(scripted, images[dev_ids], split['mean'], split['std'], target, score),
               'device_process_peak_rss_mib': process_peak_rss_mib(),
               'power_state': power_state(), 'environment': environment()}
-    (run_dir / f"verify_int8_{platform.machine()}_t{torch.get_num_threads()}.json").write_text(json.dumps(report, indent=1))
+    (run_dir / f"verify_int8{suffix}_{platform.machine()}_t{torch.get_num_threads()}.json").write_text(
+        json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
 
 
@@ -318,12 +369,15 @@ def main():
     p.add_argument('--run', required=True, nargs='+', help='run directories (with final.pt and summary.json)')
     p.add_argument('--data', default='./data')
     p.add_argument('--threads', type=int, default=0, help='verify: CPU threads for inference (0 = PyTorch default)')
+    p.add_argument('--score', choices=list(SCORES), default='logit',
+                   help='frog score: log-softmax of the int8 logits (default) or the softmax output code')
     args = p.parse_args()
     if ENGINE not in torch.backends.quantized.supported_engines:
         raise SystemExit(f"this PyTorch build lacks the {ENGINE} engine "
                          f"(has {torch.backends.quantized.supported_engines}); run under Linux or on the device")
     for run in args.run:
-        (export if args.mode == 'export' else verify)(argparse.Namespace(run=run, data=args.data, threads=args.threads))
+        (export if args.mode == 'export' else verify)(argparse.Namespace(run=run, data=args.data, threads=args.threads,
+                                                                       score=args.score))
 
 
 if __name__ == '__main__':
